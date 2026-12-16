@@ -688,6 +688,10 @@ export const italianMessages = {
   "This game is already in the install queue.": "Questo gioco è già nella coda installazioni.",
   "Recorded on this Mac. Xbox has no time played for this game.": "Registrato su questo Mac. Xbox non ha tempo di gioco per questo titolo.",
   "On this Mac": "Su questo Mac",
+  "Time played": "Tempo di gioco",
+  "The game has exited.": "Il gioco è terminato.",
+  "The game was stopped. Forced shutdown may leave unsynchronized saves.": "Il gioco è stato interrotto. La chiusura forzata può lasciare salvataggi non sincronizzati.",
+  "Xodus is running; waiting for the game window…": "Xodus è in esecuzione; in attesa della finestra del gioco…",
 } as const;
 
 export type MessageKey = keyof typeof italianMessages;

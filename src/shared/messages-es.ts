@@ -690,4 +690,8 @@ export const spanishMessages: Record<MessageKey, string> = {
   "This game is already in the install queue.": "Este juego ya está en la cola de instalación.",
   "Recorded on this Mac. Xbox has no time played for this game.": "Registrado en este Mac. Xbox no tiene tiempo de juego para este título.",
   "On this Mac": "En este Mac",
+  "Time played": "Tiempo jugado",
+  "The game has exited.": "El juego se cerró.",
+  "The game was stopped. Forced shutdown may leave unsynchronized saves.": "Se detuvo el juego. Un cierre forzado puede dejar partidas guardadas sin sincronizar.",
+  "Xodus is running; waiting for the game window…": "Xodus se está ejecutando; esperando la ventana del juego…",
 };
