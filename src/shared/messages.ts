@@ -686,6 +686,8 @@ export const italianMessages = {
   "Installed files retained, but no active account license was verified.": "File installati conservati, ma nessuna licenza attiva dell'account è stata verificata.",
   "No supported licensed content package was verified.": "Non è stato verificato alcun pacchetto di contenuti con licenza supportato.",
   "This game is already in the install queue.": "Questo gioco è già nella coda installazioni.",
+  "Recorded on this Mac. Xbox has no time played for this game.": "Registrato su questo Mac. Xbox non ha tempo di gioco per questo titolo.",
+  "On this Mac": "Su questo Mac",
 } as const;
 
 export type MessageKey = keyof typeof italianMessages;

@@ -688,4 +688,6 @@ export const spanishMessages: Record<MessageKey, string> = {
   "Installed files retained, but no active account license was verified.": "Se conservan los archivos instalados, pero no se ha verificado ninguna licencia activa de la cuenta.",
   "No supported licensed content package was verified.": "No se ha verificado ningún paquete de contenido con licencia compatible.",
   "This game is already in the install queue.": "Este juego ya está en la cola de instalación.",
+  "Recorded on this Mac. Xbox has no time played for this game.": "Registrado en este Mac. Xbox no tiene tiempo de juego para este título.",
+  "On this Mac": "En este Mac",
 };
