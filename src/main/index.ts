@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, powerSaveBlocker, screen, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, powerMonitor, powerSaveBlocker, screen, shell } from 'electron';
 import { constants, createWriteStream, existsSync, promises as fs, readFileSync, watch, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -572,7 +572,22 @@ async function startInstall(request: InstallRequest, updateGame?: Game): Promise
   finally { preparingInstall = false; }
 }
 
-function contentManager(): GameContent { return new GameContent(path.dirname(store.settings.runtimeRoot)); }
+// Time the Mac spent asleep, so a game left open overnight records play, not sleep.
+let asleepTotal = 0;
+let suspendedAt: number | undefined;
+function asleepMs(): number { return asleepTotal + (suspendedAt === undefined ? 0 : Date.now() - suspendedAt); }
+function trackSleep(): void {
+  powerMonitor.on('suspend', () => { suspendedAt ??= Date.now(); });
+  powerMonitor.on('resume', () => { if (suspendedAt !== undefined) { asleepTotal += Date.now() - suspendedAt; suspendedAt = undefined; } });
+}
+
+// One instance per data root, so its Store catalog cache survives between calls.
+let contentManagerInstance: { root: string; manager: GameContent } | undefined;
+function contentManager(): GameContent {
+  const root = path.dirname(store.settings.runtimeRoot);
+  if (contentManagerInstance?.root !== root) contentManagerInstance = { root, manager: new GameContent(root) };
+  return contentManagerInstance.manager;
+}
 async function gameContent(id: string) {
   const game = store.games.find(entry => entry.id === id);
   if (!game) throw Error('Game not found.');
@@ -602,11 +617,23 @@ async function installAddOns(parents: unknown) {
 async function queueInstallAddOns(task: DownloadTask): Promise<void> {
   const game = store.games.find(entry => path.resolve(entry.path) === path.resolve(task.destination));
   if (!game || !task.addOns?.length) return;
-  try {
-    const result = await installGameContents(game.id, task.addOns);
-    for (const productId of result.queued) task.log.push(`Queued add-on ${productId}.`);
-    for (const { productId, error } of result.failed) task.log.push(`Add-on ${productId} was not queued: ${error}`);
-  } catch (error) { task.log.push(`Add-ons were not queued: ${(error as Error).message}`); }
+  // The launcher may be busy right when the game finishes (another install
+  // being prepared, a launch, a sign-in): retry for a while before giving up.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const result = await installGameContents(game.id, task.addOns);
+      for (const productId of result.queued) task.log.push(`Queued add-on ${productId}.`);
+      for (const { productId, error } of result.failed) task.log.push(`Add-on ${productId} was not queued: ${error}`);
+      break;
+    } catch (error) {
+      if (attempt >= 18 || shutdownStarted) {
+        task.log.push(`Add-ons were not queued: ${(error as Error).message}`);
+        task.error = 'Add-ons were not queued. Install them from Manage content.';
+        break;
+      }
+      await new Promise(resolve => setTimeout(resolve, 10_000));
+    }
+  }
   task.addOns = undefined;
   await store.updateDownload(task.id, task);
   emitSnapshot();
@@ -726,6 +753,9 @@ async function prepareInstall(request: InstallRequest, updateGame?: Game, conten
     if (shutdownStarted || isCancelled()) return;
     await downloadCleanup.prepare(task);
     if (shutdownStarted || isCancelled()) return;
+    // Unregister an installed package only now that its files are about to be
+    // replaced, not while it waits in the queue or if queueing fails.
+    if (content) await content.manager.invalidate(content.game, content.pkg);
     await store.updateDownload(id, { status: 'running', phase: updateGame ? 'Checking installed files with Xodus…' : 'Starting Xodus streaming…' });
     if (shutdownStarted || isCancelled()) return;
     await runDownload(task, binary, market, updateGame, content);
@@ -1160,10 +1190,11 @@ async function prepareGameLaunch(id: string): Promise<void> {
       environment.XODUS_SOCKET = serviceSession.socketPath;
       environment.XODUS_BRIDGE_PORT = String(serviceSession.bridgePort);
       environment.XODUS_BRIDGE_KEY = serviceSession.bridgeKey;
-      // 'auto' never overwrites either side of a conflict. 'download' replaced
-      // a newer local save that an interrupted exit left unuploaded, so it is
-      // not used until the runtime resolves conflicts by the newest copy.
-      environment.XODUS_SAVE_SYNC = 'auto';
+      // 'newest' (xgameruntime-save-sync-newest.patch): a container changed on
+      // both sides keeps the newer copy. 'auto' refused it and kept cloud saves
+      // off after an interrupted exit upload; 'download' would replace a newer
+      // local save with the older cloud copy.
+      environment.XODUS_SAVE_SYNC = 'newest';
       addGameLog('Xbox cloud save preview is enabled. Saves may download from and upload to the account cloud.');
       // The Highball wrapper stages it in the launch view, as the runtime's wine-launcher does on Linux.
       const playFabProxy = path.join(path.dirname(wine), '..', 'share', 'xodus-nexus', 'compat', 'PlayFabGameSave.dll');
@@ -1184,6 +1215,7 @@ async function prepareGameLaunch(id: string): Promise<void> {
     gameOperation.status = 'running';
     gameOperation.phase = 'Xodus is running; waiting for the game window…';
     const playStartedAt = Date.now();
+    const asleepAtStart = asleepMs();
     const playedGameId = gameOperation.gameId;
     emitSnapshot();
     void tracked.result.then((result) => {
@@ -1210,8 +1242,10 @@ async function prepareGameLaunch(id: string): Promise<void> {
       releaseDisplay();
       finalizingGame = true;
       try {
-        const played = store.games.find(entry => entry.id === playedGameId);
-        const localPlay = played && recordLocalSession(played.localPlay, playStartedAt, Date.now());
+        // A run that failed is not play time, even if it took a while to fail.
+        const runFailed = gameOperation?.id === operationId && gameOperation.status === 'failed';
+        const played = runFailed ? undefined : store.games.find(entry => entry.id === playedGameId);
+        const localPlay = played && recordLocalSession(played.localPlay, playStartedAt, Date.now(), asleepMs() - asleepAtStart);
         if (played && localPlay && localPlay !== played.localPlay) await store.patchGame(played.id, { localPlay }).catch(error => addGameLog(`Local play time was not saved: ${(error as Error).message}`));
         operations.delete(operationId);
         gameProcesses.delete(operationId);
@@ -2064,6 +2098,7 @@ async function createWindow(): Promise<void> {
 }
 
 app.whenReady().then(async () => {
+  trackSleep();
   if (!primaryInstance) return;
   if (startupError) { dialog.showErrorBox('Invalid Nexus shortcut', startupError.message); app.quit(); return; }
   if (!demoMode) {
