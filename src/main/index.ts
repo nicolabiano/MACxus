@@ -1178,7 +1178,8 @@ async function prepareGameLaunch(id: string): Promise<void> {
       addGameLog(`Selected package language: ${locale}.`);
       await syncPrefixUserLocale(wineCommand, gamePrefix, locale, environment, addGameLog);
     }
-    if (isMac) await syncPrefixRetinaMode(wineCommand, gamePrefix, game.launchTools?.retina === true, environment, addGameLog);
+    if (isMac) await syncPrefixRetinaMode(wineCommand, gamePrefix, game.launchTools?.retina === true, environment, addGameLog,
+      store.games.some(entry => entry.launchTools?.retina === true));
     await syncUnrealCultureGameIni(gamePrefix, game.path, titleId, locale, addGameLog);
     if (cloudRuntime) {
       let serviceRoot = app.getPath('userData');
