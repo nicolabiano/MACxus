@@ -147,6 +147,58 @@ function unsafeEntry(entry: string): boolean {
 class DownloadRejected extends Error {}
 
 export const DOWNLOAD_ATTEMPTS = 3;
+/** The engine's x86-64 Wine loaders: bin/wine starts a game, the x86_64-unix copy is what ntdll re-executes. */
+export const HIGHBALL_LOADERS = [path.join('engine', 'bin', 'wine'), path.join('engine', 'lib', 'wine', 'x86_64-unix', 'wine')] as const;
+/** Code-signing identifier given to an unsigned loader. */
+export const HIGHBALL_LOADER_IDENTIFIER = 'app.macxus.wine';
+const MACH_O_MAGICS = new Set([0xfeedfacf, 0xcffaedfe, 0xcafebabe, 0xbebafeca]);
+
+type Runner = (command: string, args: string[]) => Promise<{ code: number; output: string }>;
+
+/**
+ * Ad-hoc signs the engine's Wine loaders when they carry no signature. Highball builds them from
+ * CrossOver's sources but does not sign them (CrossOver's notarized app does), and on macOS 27 the
+ * Neural Engine refuses to compile a model for a process without a signing identifier: MetalFX's
+ * temporal scaler then runs its network on the GPU, which overruns the GPU watchdog and freezes the
+ * game (`D3DM_ENABLE_METALFX=1`). A loader that is already signed is left alone. The signature is
+ * made on a copy that is renamed over the loader, so the kernel never sees a running binary change.
+ * Failures are logged and the loader stays as it was: games still run, only MetalFX can hang.
+ * Returns the loaders that were signed.
+ */
+export async function signHighballLoaders(engineRoot: string, log: (line: string) => void = () => undefined, runner: Runner = (command, args) => run(command, args)): Promise<string[]> {
+  const signed: string[] = [];
+  for (const relative of HIGHBALL_LOADERS) {
+    const loader = path.join(engineRoot, relative);
+    const head = await readHead(loader);
+    if (!head || !MACH_O_MAGICS.has(head.readUInt32BE(0))) continue;
+    const status = await runner('/usr/bin/codesign', ['--display', loader]).catch(() => ({ code: -1, output: '' }));
+    if (status.code === 0 || !/not signed at all/.test(status.output)) continue;
+    const copy = `${loader}.signing-${process.pid}`;
+    try {
+      await fs.copyFile(loader, copy);
+      await fs.chmod(copy, (await fs.stat(loader)).mode);
+      const result = await runner('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', HIGHBALL_LOADER_IDENTIFIER, copy]);
+      if (result.code !== 0) throw new Error(result.output.trim().split('\n').pop() || `codesign exited with ${result.code}`);
+      await fs.rename(copy, loader);
+      signed.push(relative);
+    } catch (error) {
+      await fs.rm(copy, { force: true });
+      log(`Firma del loader Highball ${relative} non riuscita (MetalFX può bloccare la GPU): ${(error as Error).message}`);
+    }
+  }
+  if (signed.length) log(`Loader Highball firmati ad hoc (${HIGHBALL_LOADER_IDENTIFIER}): ${signed.join(', ')}.`);
+  return signed;
+}
+
+async function readHead(file: string): Promise<Buffer | undefined> {
+  const handle = await fs.open(file, 'r').catch(() => undefined);
+  if (!handle) return undefined;
+  try {
+    const head = Buffer.alloc(4);
+    const { bytesRead } = await handle.read(head, 0, 4, 0);
+    return bytesRead === 4 ? head : undefined;
+  } finally { await handle.close(); }
+}
 
 /**
  * Streams url into a new file, enforcing the pinned size and SHA-256. A transient failure
@@ -605,6 +657,8 @@ export async function prepareHighballRunner(
   }
   const env: NodeJS.ProcessEnv = { ...process.env, WINEPREFIX: prefix, WINEDEBUG: process.env.WINEDEBUG ?? '-all' };
   await fs.mkdir(bottlesRoot, { recursive: true });
+  // Before Wine runs, so no loader is replaced under a running process.
+  await signHighballLoaders(engineRoot, log);
 
   let existed = true;
   try { await fs.access(path.join(prefix, 'system.reg')); } catch { existed = false; }

@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { MAC_PREFIX_SETTINGS, MAC_RUNTIME_DLLS } from './crossover.js';
 import {
   HIGHBALL_ENGINE_ASSET, HIGHBALL_ENGINE_RELEASE, HIGHBALL_ENGINE_SHA256_ASSET, HIGHBALL_ENGINE_SIZE, HIGHBALL_ENGINE_TAG,
-  HIGHBALL_FRAMEWORKS, DOWNLOAD_ATTEMPTS, ensureMoltenVkLink, highballEngineInstalled, highballRenderersMissing, installedRenderers, rendererSelection, installBundledD3D12Shim, installHighballEngineOverrides, highballWrapperScript, installHighballEngine, patchPeExportName, prepareD3D12Shim, prepareHighballRunner, type HighballRelease,
+  HIGHBALL_FRAMEWORKS, DOWNLOAD_ATTEMPTS, ensureMoltenVkLink, highballEngineInstalled, highballRenderersMissing, installedRenderers, rendererSelection, installBundledD3D12Shim, installHighballEngineOverrides, highballWrapperScript, installHighballEngine, patchPeExportName, prepareD3D12Shim, prepareHighballRunner, signHighballLoaders, HIGHBALL_LOADERS, HIGHBALL_LOADER_IDENTIFIER, type HighballRelease,
 } from './highball-engine.js';
 
 const temporary: string[] = [];
@@ -815,5 +815,82 @@ describe('ensureMoltenVkLink', () => {
     await symlink('/nowhere/libMoltenVK.dylib', path.join(root, 'renderers', 'vulkan', 'libMoltenVK.dylib'));
     await ensureMoltenVkLink(root);
     expect(await readFile(path.join(root, 'renderers', 'vulkan', 'libMoltenVK.dylib'), 'utf8')).toBe('moltenvk');
+  });
+});
+
+describe('signHighballLoaders', () => {
+  const machO = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 1, 2, 3, 4]);
+  async function engine(content: Buffer | string = machO): Promise<string> {
+    const root = await tmp();
+    for (const loader of HIGHBALL_LOADERS) {
+      await mkdir(path.dirname(path.join(root, loader)), { recursive: true });
+      await writeFile(path.join(root, loader), content, { mode: 0o755 });
+    }
+    return root;
+  }
+  function fakeCodesign(state: { unsigned: boolean; failSign?: boolean }) {
+    const calls: string[][] = [];
+    const runner = async (_command: string, args: string[]) => {
+      calls.push(args);
+      if (args[0] === '--display') return state.unsigned ? { code: 1, output: `${args[1]}: code object is not signed at all` } : { code: 0, output: 'Executable=x' };
+      if (state.failSign) return { code: 1, output: 'codesign failed' };
+      await writeFile(args[args.length - 1], Buffer.concat([machO, Buffer.from('signed')]));
+      return { code: 0, output: '' };
+    };
+    return { calls, runner };
+  }
+
+  it('signs each unsigned loader on a copy renamed over it, keeping its mode', async () => {
+    const root = await engine();
+    const { calls, runner } = fakeCodesign({ unsigned: true });
+    const lines: string[] = [];
+    expect(await signHighballLoaders(root, line => lines.push(line), runner)).toEqual([...HIGHBALL_LOADERS]);
+    for (const loader of HIGHBALL_LOADERS) {
+      expect((await readFile(path.join(root, loader))).toString('latin1').endsWith('signed')).toBe(true);
+      expect((await stat(path.join(root, loader))).mode & 0o777).toBe(0o755);
+    }
+    const sign = calls.filter(args => args[0] === '--force');
+    expect(sign).toHaveLength(2);
+    expect(sign[0]).toEqual(['--force', '--sign', '-', '--identifier', HIGHBALL_LOADER_IDENTIFIER, expect.stringContaining('.signing-')]);
+    expect(lines.at(-1)).toContain(HIGHBALL_LOADER_IDENTIFIER);
+    expect((await readdir(path.join(root, 'engine', 'bin'))).filter(name => name.includes('.signing-'))).toEqual([]);
+  });
+
+  it('leaves signed loaders and files that are not Mach-O alone', async () => {
+    const signedRoot = await engine();
+    const signed = fakeCodesign({ unsigned: false });
+    expect(await signHighballLoaders(signedRoot, undefined, signed.runner)).toEqual([]);
+    expect(signed.calls.every(args => args[0] === '--display')).toBe(true);
+    const scriptRoot = await engine('#!/bin/sh\n');
+    const script = fakeCodesign({ unsigned: true });
+    expect(await signHighballLoaders(scriptRoot, undefined, script.runner)).toEqual([]);
+    expect(script.calls).toEqual([]);
+    expect(await signHighballLoaders(await tmp(), undefined, script.runner)).toEqual([]);
+  });
+
+  it('keeps the original loader and logs when signing fails', async () => {
+    const root = await engine();
+    const lines: string[] = [];
+    expect(await signHighballLoaders(root, line => lines.push(line), fakeCodesign({ unsigned: true, failSign: true }).runner)).toEqual([]);
+    for (const loader of HIGHBALL_LOADERS) expect(await readFile(path.join(root, loader))).toEqual(machO);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('codesign failed');
+    expect((await readdir(path.join(root, 'engine', 'bin')))).toEqual(['wine']);
+  });
+
+  it.runIf(process.platform === 'darwin')('signs a real unsigned Mach-O with codesign', async () => {
+    const root = await engine();
+    for (const loader of HIGHBALL_LOADERS) {
+      const target = path.join(root, loader);
+      execFileSync('/bin/cp', ['/usr/bin/true', target]);
+      execFileSync('/usr/bin/codesign', ['--remove-signature', target]);
+    }
+    expect(await signHighballLoaders(root)).toEqual([...HIGHBALL_LOADERS]);
+    for (const loader of HIGHBALL_LOADERS) {
+      const shown = spawnSync('/usr/bin/codesign', ['--display', '--verbose=2', path.join(root, loader)], { encoding: 'utf8' });
+      expect(shown.stderr).toContain(`Identifier=${HIGHBALL_LOADER_IDENTIFIER}`);
+      expect(spawnSync('/usr/bin/codesign', ['--verify', '--strict', path.join(root, loader)]).status).toBe(0);
+    }
+    expect(await signHighballLoaders(root)).toEqual([]);
   });
 });
